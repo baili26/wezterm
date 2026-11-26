@@ -1144,7 +1144,7 @@ impl ListPreviewSource for SnippetSource {
     }
 
     fn help_text(&self) -> &str {
-        "arrows select  ^n new  ^d delete  ^t edit-meta  ^r rescan  ^j/^k scroll  alt+w wrap  pgup/pgdn page"
+        "arrows select  alt+1..9 nth  ^n new  ^d delete  ^t edit-meta  ^r rescan  ^j/^k scroll  alt+w wrap  pgup/pgdn page"
     }
 
     fn preview_override(

@@ -536,6 +536,16 @@ impl ListPreviewModal {
             .and_then(|m| m.matches.get(row).copied())
     }
 
+    /// Item for `Alt+<digit>`: the digit-th match, not the digit-th screen
+    /// row, so scrolling never changes what a shortcut inserts.
+    fn match_for_digit(&self, digit: char) -> Option<usize> {
+        let n = digit.to_digit(10)? as usize;
+        self.matches
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.matches.get(n.checked_sub(1)?).copied())
+    }
+
     /// Keep `top` such that the last page of matches fills the body: without
     /// this the list can scroll past the end and show a run of blank rows
     /// (which reads as "an empty entry appeared at the bottom").
@@ -1321,6 +1331,18 @@ impl Modal for ListPreviewModal {
                 *self.wrap.borrow_mut() = !wrap;
                 self.element.borrow_mut().take();
             }
+            // Alt+1..9 inserts the Nth match, exactly like Enter on that row.
+            // Must stay above the `_` fallback: edit_line ignores Alt, so a
+            // digit there would be swallowed into a no-op.
+            (KeyCode::Char(c @ '1'..='9'), KeyModifiers::ALT) => {
+                if let Some(idx) = self.match_for_digit(c) {
+                    let mut ctx = self.accept_ctx(term_window);
+                    self.source.accept(&mut ctx, idx, false);
+                    flush_messages(&mut ctx);
+                }
+                term_window.cancel_modal();
+                return Ok(true);
+            }
             (KeyCode::Char('k'), KeyModifiers::CTRL) => self.scroll_preview(-1),
             (KeyCode::Char('j'), KeyModifiers::CTRL) => self.scroll_preview(1),
             (KeyCode::Char('r'), KeyModifiers::CTRL) => {
@@ -1498,20 +1520,27 @@ impl Modal for ListPreviewModal {
                     } else {
                         row.gutter.chars().next().unwrap().to_string()
                     };
-                    // Gutter is two cells: the marker (pin/danger) and the
-                    // selection bar.  They are separate columns so the bar
-                    // never hides the marker.
+                    // Gutter is three cells: the marker (pin/danger), the
+                    // selection bar and the Alt+1..9 number.  They are
+                    // separate columns so the bar never hides the marker.
                     spans.push(Span::normal(pad_to_width(&gutter, 1)));
                     if display_idx == selected_row {
                         spans.push(Span::normal("\u{258c}"));
                     } else {
                         spans.push(Span::normal(" "));
                     }
+                    // Numbered by match, not by screen row, so scrolling never
+                    // renumbers a snippet.
+                    if row_idx < 9 {
+                        spans.push(Span::dim(format!("{} ", row_idx + 1)));
+                    } else {
+                        spans.push(Span::normal("  "));
+                    }
 
                     let badge_width_limit = (rect.list_cols * 2 / 5).max(3);
                     let badges = truncate_to_width(&row.badges, badge_width_limit);
                     let badge_w = display_width(&badges);
-                    let title_width = rect.list_cols.saturating_sub(3 + badge_w + 1);
+                    let title_width = rect.list_cols.saturating_sub(5 + badge_w + 1);
                     let title = truncate_to_width(&row.title, title_width);
                     let title_w = display_width(&title);
 
@@ -2368,6 +2397,8 @@ mod tests {
             (KeyCode::Char('d'), KeyModifiers::CTRL),
             (KeyCode::Char('t'), KeyModifiers::CTRL),
             (KeyCode::Char('w'), KeyModifiers::ALT),
+            (KeyCode::Char('1'), KeyModifiers::ALT),
+            (KeyCode::Char('9'), KeyModifiers::ALT),
         ] {
             let mut text = String::from("abc");
             let mut cursor = 3;
@@ -2377,6 +2408,25 @@ mod tests {
             );
             assert_eq!(text, "abc");
         }
+    }
+
+    #[test]
+    fn alt_digit_picks_nth_match() {
+        let modal = modal_with(12);
+        *modal.matches.borrow_mut() = Some(MatchResults {
+            selection: String::new(),
+            generation: 0,
+            matches: vec![7, 3, 11, 0],
+        });
+        assert_eq!(modal.match_for_digit('1'), Some(7));
+        assert_eq!(modal.match_for_digit('3'), Some(11));
+        assert_eq!(modal.match_for_digit('4'), Some(0));
+        assert_eq!(modal.match_for_digit('5'), None);
+        assert_eq!(modal.match_for_digit('0'), None);
+
+        // Before the first filter pass there are no matches to pick from.
+        *modal.matches.borrow_mut() = None;
+        assert_eq!(modal.match_for_digit('1'), None);
     }
 
     #[test]
