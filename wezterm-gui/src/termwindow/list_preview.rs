@@ -1617,7 +1617,17 @@ impl Modal for ListPreviewModal {
 
                     if !badges.is_empty() {
                         spans.push(Span::normal(" "));
-                        spans.push(Span::dim(badges));
+                        // The badges (directory and tags) are part of what the
+                        // query is matched against, so a hit there has to show
+                        // up too - otherwise a row matches with nothing
+                        // highlighted and the reason is invisible.
+                        for span in Self::highlight_spans(&badges, &selection) {
+                            spans.push(if span.highlight {
+                                span
+                            } else {
+                                Span::dim(span.text)
+                            });
+                        }
                     }
                 }
                 None => spans.push(Span::normal(" ".repeat(rect.list_cols))),
@@ -1981,7 +1991,12 @@ impl ListPreviewModal {
             // text is its own element with its own background.
             let mut list_children = vec![];
             for span in &list_spans {
-                let text = if span.accent {
+                // Match wins over accent wins over dim: a tinted row must
+                // still show *why* it matched, and the badges are matched
+                // against too.
+                let text = if span.highlight {
+                    colors.match_fg
+                } else if span.accent {
                     colors.accent_fg
                 } else if span.dim {
                     colors.dim_fg

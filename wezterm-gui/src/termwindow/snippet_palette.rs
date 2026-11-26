@@ -577,16 +577,29 @@ fn score_snippet(snippet: &Snippet, terms: &[Term]) -> Option<u32> {
                 score += 50;
             }
             Term::Fuzzy(text) => {
-                let haystack = format!(
-                    "{} {} {} {}",
-                    snippet.title,
-                    snippet.desc,
-                    snippet.tags.join(" "),
-                    snippet.rel
-                );
+                // Match field by field, best one wins.  Concatenating the
+                // fields let characters come from different places - `tmux`
+                // matched "systemctl ..." via `t`,`m`,`u` in the title and
+                // `x` in the file name - so the row appeared with a partial
+                // highlight or none at all and there was no way to tell why
+                // it matched.
+                //
+                // The file name is left out on purpose: `k8s` used to hit
+                // "kubectl get pods ..." through `8` and `s` in
+                // "inbox/1794896149.snip".  An untitled snippet still matches
+                // by file name, because its title *is* the path.
+                let tags = snippet.tags.join(" ");
                 let pattern = matcher_pattern(text);
-                let s = matcher_score(&pattern, &haystack)?;
-                score = score.saturating_add(s);
+                let best = [
+                    snippet.title.as_str(),
+                    snippet.desc.as_str(),
+                    tags.as_str(),
+                    dir_of(&snippet.rel),
+                ]
+                .into_iter()
+                .filter_map(|field| matcher_score(&pattern, field))
+                .max()?;
+                score = score.saturating_add(best);
             }
         }
     }
@@ -1321,6 +1334,13 @@ mod tests {
         // Body searches are single tokens: whitespace splits the query.
         assert_eq!(titles("/drop"), vec!["boom"]);
         assert_eq!(titles("#debug !").len(), 0);
+
+        // The file name must not be searchable: a fuzzy hit on
+        // "inbox/1794896149.snip" made a row match with nothing highlighted,
+        // so the user could not tell why it was found.
+        assert_eq!(titles("1794896149"), Vec::<String>::new());
+        // ...but the directory still is, because it is shown as a badge.
+        assert_eq!(titles("8s"), vec!["deploy", "pod"]);
     }
 
     #[test]
