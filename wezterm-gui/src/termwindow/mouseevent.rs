@@ -91,9 +91,13 @@ impl super::TermWindow {
             .sub((padding_left + border.left.get() as f32) as isize)
             .max(0) as f32)
             / self.render_metrics.cell_size.width as f32;
-        let x = if !pane.is_mouse_grabbed() {
+        let x = if !pane.is_mouse_grabbed() && self.get_modal().is_none() {
             // Round the x coordinate so that we're a bit more forgiving of
-            // the horizontal position when selecting cells
+            // the horizontal position when selecting cells.
+            //
+            // Not for a modal: rounding pushes the right half of a cell into
+            // the next column, and the modal needs `x` to line up with
+            // `x_pixel_offset` so it can hit-test sub-cell.
             x.round()
         } else {
             x

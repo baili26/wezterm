@@ -385,10 +385,15 @@ struct MatchResults {
 }
 
 /// Where the panel ended up on screen, in terminal cells.
+///
+/// `x`/`y` are the **content** origin (inside the border and padding) and keep
+/// their fractional part: `mouse_event_impl` reports whole cells plus a pixel
+/// offset, and rounding the origin to a cell shifted every hit test by up to
+/// half a row.
 #[derive(Debug, Clone, Copy)]
 struct PanelRect {
-    x: usize,
-    y: usize,
+    x: f32,
+    y: f32,
     cols: usize,
     rows: usize,
     /// Row (panel-local) of the first body row
@@ -396,6 +401,45 @@ struct PanelRect {
     body_rows: usize,
     list_cols: usize,
     preview_cols: usize,
+}
+
+/// A click resolved against the panel.
+#[derive(Debug, PartialEq, Eq)]
+struct ClickAt {
+    /// Body row under the click; `None` on the input line, rules or footer.
+    row: Option<usize>,
+    /// Whether the click is in the list column.
+    in_list: bool,
+    /// Column inside the list, or inside the preview when `!in_list`.
+    col: usize,
+}
+
+impl PanelRect {
+    /// Resolve a click given in cells (`fx`/`fy` may be fractional).
+    /// `None` means the click missed the panel entirely.
+    fn click_at(&self, fx: f32, fy: f32) -> Option<ClickAt> {
+        let x = fx - self.x;
+        let y = fy - self.y;
+        if x < 0. || y < 0. || x >= (self.cols.saturating_sub(2)) as f32 || y >= self.rows as f32 {
+            return None;
+        }
+        // `x`/`y` are the content origin, so the first column is the input
+        // line's, not the border's.
+        let col = x.floor() as usize;
+        let row = (y.floor() as usize)
+            .checked_sub(self.body_top)
+            .filter(|row| *row < self.body_rows);
+        let in_list = col < self.list_cols;
+        Some(ClickAt {
+            row,
+            in_list,
+            col: if in_list {
+                col
+            } else {
+                col.saturating_sub(self.list_cols + 1)
+            },
+        })
+    }
 }
 
 /// A drag-selection inside the preview: (start row, start column) inclusive,
@@ -695,8 +739,8 @@ impl ListPreviewModal {
         let chrome = if footer_visible { 5 } else { 3 };
         let body_rows = panel_rows.saturating_sub(chrome).max(1);
         PanelRect {
-            x: 0,
-            y: 0,
+            x: 0.,
+            y: 0.,
             cols: panel_cols,
             rows: panel_rows,
             body_top: 2,
@@ -1012,32 +1056,34 @@ impl Modal for ListPreviewModal {
             None => return Ok(()),
         };
 
-        let inside = event.x >= rect.x
-            && event.x < rect.x + rect.cols
-            && event.y >= rect.y as i64
-            && event.y < (rect.y + rect.rows) as i64;
+        // `x`/`y` are whole cells with the click's sub-cell position in the
+        // pixel offsets; adding them back gives the exact cell the pointer is
+        // over, instead of the cell the terminal truncated/rounded it to.
+        let cell_w = term_window.render_metrics.cell_size.width.max(1) as f32;
+        let cell_h = term_window.render_metrics.cell_size.height.max(1) as f32;
+        let fx = event.x as f32 + event.x_pixel_offset.max(0) as f32 / cell_w;
+        let fy = event.y as f32 + event.y_pixel_offset.max(0) as f32 / cell_h;
 
-        if !inside {
-            // A click outside the panel only dismisses a preview selection; it
-            // does not close the panel.  Closing is Esc / Ctrl+Alt+O / Enter,
-            // so a stray click cannot lose the current search.
-            if matches!(event.kind, MouseEventKind::Press) && event.button == MouseButton::Left {
-                if self.preview_selection.borrow_mut().take().is_some() {
-                    self.element.borrow_mut().take();
-                    term_window.invalidate_modal();
+        let click = match rect.click_at(fx, fy) {
+            Some(click) => click,
+            None => {
+                // A click outside the panel only dismisses a preview selection;
+                // it does not close the panel.  Closing is Esc / Ctrl+Alt+O /
+                // Enter, so a stray click cannot lose the current search.
+                if matches!(event.kind, MouseEventKind::Press) && event.button == MouseButton::Left
+                {
+                    if self.preview_selection.borrow_mut().take().is_some() {
+                        self.element.borrow_mut().take();
+                        term_window.invalidate_modal();
+                    }
                 }
+                return Ok(());
             }
-            return Ok(());
-        }
+        };
 
-        // Panel-local coordinates.  One cell of border/padding around the
-        // content, so shift by 1 before comparing against body rows.
-        let local_y = (event.y - rect.y as i64).max(0) as usize;
-        let local_x = (event.x - rect.x).max(1) - 1;
-        let body_index = local_y.checked_sub(rect.body_top);
-        let in_list = local_x < rect.list_cols;
-        // list column, one separator cell, then preview
-        let preview_col = local_x.saturating_sub(rect.list_cols + 1);
+        let body_index = click.row;
+        let in_list = click.in_list;
+        let preview_col = click.col;
 
         match event.kind {
             MouseEventKind::Press => match event.button {
@@ -2176,12 +2222,14 @@ impl ListPreviewModal {
         )?;
 
         // Convert the pixel origin back into cell coordinates for the mouse
-        // handler.  Cells are measured from the padding/border origin, the
-        // same way `mouse_event_impl` does it.
-        let origin_x = ((padding_left + x_adjust) / cell_w).round() as usize;
-        let origin_y = (((top_pixel_y + y_adjust) - top_bar_height - padding_top) / cell_h)
-            .round()
-            .max(0.) as usize;
+        // handler.  `mouse_event_impl` measures cells from the window padding
+        // and the OS border, so use the same basis and keep the fraction:
+        // rounding here moved every hit test by up to half a cell, which is
+        // what made a row only clickable along its top edge.
+        let x_basis = padding_left + border.left.get() as f32;
+        let y_basis = top_pixel_y;
+        let origin_x = (computed.content_rect.min_x() - x_basis) / cell_w;
+        let origin_y = ((computed.content_rect.min_y() - y_basis) / cell_h).max(0.);
 
         let computed_rect = PanelRect {
             x: origin_x,
@@ -2335,6 +2383,47 @@ mod tests {
         *modal.top_row.borrow_mut() = 9;
         let clamped = modal.clamp_top(9);
         assert_eq!(clamped, 0);
+    }
+
+    #[test]
+    fn click_at_resolves_half_cells() {
+        // A 60x20 panel at cell (3, 2); content starts one cell inside.
+        let rect = PanelRect {
+            x: 3.,
+            y: 2.,
+            cols: 60,
+            rows: 20,
+            body_top: 2,
+            body_rows: 10,
+            list_cols: 20,
+            preview_cols: 37,
+        };
+
+        // Anywhere in a body row selects it, top half or bottom half.  This
+        // is the bug the fractional origin fixed: `y` used to be truncated
+        // against a rounded origin, so only the row's top edge hit.
+        // Body row 2 sits at panel-local y 4 (2 rows of chrome + 2).
+        let top = rect.click_at(4.1, 6.1).unwrap();
+        let bottom = rect.click_at(4.1, 6.9).unwrap();
+        assert_eq!((top.row, top.in_list), (Some(2), true));
+        assert_eq!((bottom.row, bottom.in_list), (Some(2), true));
+
+        // List, separator, preview: local col 0..20 is the list, 20 the
+        // separator, 21.. the preview.
+        let list = rect.click_at(3.0 + 19.9, 6.1).unwrap();
+        assert_eq!((list.in_list, list.col), (true, 19));
+        let preview = rect.click_at(3.0 + 21.0 + 5.5, 6.1).unwrap();
+        assert_eq!((preview.in_list, preview.col), (false, 5));
+
+        // The input line and the rules are inside the panel but not a row.
+        assert_eq!(rect.click_at(4.0, 2.5).unwrap().row, None);
+        assert_eq!(rect.click_at(4.0, 3.5).unwrap().row, None);
+
+        // Outside the box, including the border cells.
+        assert!(rect.click_at(2.0, 6.5).is_none());
+        assert!(rect.click_at(70.0, 6.5).is_none());
+        assert!(rect.click_at(4.0, 1.0).is_none());
+        assert!(rect.click_at(4.0, 25.0).is_none());
     }
 
     #[test]
