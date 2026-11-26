@@ -103,6 +103,8 @@ pub struct Span {
     pub dim: bool,
     /// Render with the "matched a search query" color
     pub highlight: bool,
+    /// Render with the accent color (list column only)
+    pub accent: bool,
 }
 
 impl Span {
@@ -111,6 +113,7 @@ impl Span {
             text: text.into(),
             dim: false,
             highlight: false,
+            accent: false,
         }
     }
 
@@ -119,6 +122,7 @@ impl Span {
             text: text.into(),
             dim: true,
             highlight: false,
+            accent: false,
         }
     }
 
@@ -127,6 +131,7 @@ impl Span {
             text: text.into(),
             dim: false,
             highlight: true,
+            accent: false,
         }
     }
 
@@ -146,6 +151,10 @@ pub struct ListRowText {
     pub title: String,
     /// Right-aligned text inside the list column, e.g. tags
     pub badges: String,
+    /// Draw the title in the accent color, so rows a source wants to stand out
+    /// (the snippet palette uses this for multi-line snippets) are spotted at
+    /// a glance.
+    pub accent: bool,
 }
 
 /// What the modal is currently doing besides browsing.
@@ -823,6 +832,7 @@ impl ListPreviewModal {
                             text: std::mem::take(&mut cur),
                             dim: span.dim,
                             highlight: false,
+                            accent: span.accent,
                         }
                     });
                 }
@@ -838,6 +848,7 @@ impl ListPreviewModal {
                         text: cur,
                         dim: span.dim,
                         highlight: false,
+                        accent: span.accent,
                     }
                 });
             }
@@ -1545,6 +1556,13 @@ impl Modal for ListPreviewModal {
                     let title_w = display_width(&title);
 
                     let mut title_spans = Self::highlight_spans(&title, &selection);
+                    if row.accent {
+                        // Accent rows keep the match color on the characters
+                        // that matched and tint the rest.
+                        for span in &mut title_spans {
+                            span.accent = !span.highlight;
+                        }
+                    }
                     let pad = title_width.saturating_sub(title_w);
                     if pad > 0 {
                         title_spans.push(Span::normal(" ".repeat(pad)));
@@ -1690,6 +1708,8 @@ struct PanelColors {
     fg: LinearRgba,
     dim_fg: LinearRgba,
     match_fg: LinearRgba,
+    /// Title color for rows whose source asked for emphasis.
+    accent_fg: LinearRgba,
     sel_fg: LinearRgba,
     sel_bg: LinearRgba,
     bg: LinearRgba,
@@ -1764,6 +1784,7 @@ impl ListPreviewModal {
             fg,
             dim_fg,
             match_fg: cfg.match_fg.to_linear(),
+            accent_fg: cfg.multiline_fg.to_linear(),
             sel_fg: cfg.selection_fg.to_linear(),
             sel_bg: cfg.selection_bg.to_linear(),
             bg,
@@ -1914,7 +1935,13 @@ impl ListPreviewModal {
             // text is its own element with its own background.
             let mut list_children = vec![];
             for span in &list_spans {
-                let text = if span.dim { colors.dim_fg } else { list_fg };
+                let text = if span.accent {
+                    colors.accent_fg
+                } else if span.dim {
+                    colors.dim_fg
+                } else {
+                    list_fg
+                };
                 list_children.push(
                     Element::new(&font, ElementContent::Text(span.text.clone())).colors(
                         ElementColors {
@@ -2216,6 +2243,7 @@ mod tests {
                 gutter: " ".to_string(),
                 title: format!("item {idx}"),
                 badges: String::new(),
+                accent: false,
             }
         }
         fn preview_lines(

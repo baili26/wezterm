@@ -51,6 +51,11 @@ pub struct SnippetPanelConfig {
     #[dynamic(default = "default_snippet_panel_match_fg")]
     pub match_fg: RgbaColor,
 
+    /// Title color for multi-line snippets, so they can be told apart from
+    /// one-liners at a glance.  Matched characters keep `match_fg`.
+    #[dynamic(default = "default_snippet_panel_multiline_fg")]
+    pub multiline_fg: RgbaColor,
+
     /// Show a desktop notification for snippet actions.  Off by default:
     /// the panel's footer already reports what happened, and many desktop
     /// notification daemons do not honour the timeout.
@@ -191,6 +196,10 @@ fn default_snippet_panel_match_fg() -> RgbaColor {
     (0xff, 0xd7, 0x5f).into()
 }
 
+fn default_snippet_panel_multiline_fg() -> RgbaColor {
+    (0x7f, 0xd0, 0xff).into()
+}
+
 fn default_snippet_panel_notify_ms() -> u64 {
     10_000
 }
@@ -215,6 +224,7 @@ impl Default for SnippetPanelConfig {
             selection_bg: default_snippet_panel_selection_bg(),
             selection_fg: default_snippet_panel_selection_fg(),
             match_fg: default_snippet_panel_match_fg(),
+            multiline_fg: default_snippet_panel_multiline_fg(),
             desktop_notifications: false,
             notify_timeout_ms: default_snippet_panel_notify_ms(),
             footer_fg: default_snippet_panel_footer_fg(),

@@ -901,6 +901,7 @@ impl ListPreviewSource for SnippetSource {
                     " ".to_string()
                 },
                 title: snippet.title.clone(),
+                accent: snippet.is_multiline,
                 badges: format!(
                     "{}{}",
                     dir_of(&snippet.rel),
@@ -1320,6 +1321,31 @@ mod tests {
         // Body searches are single tokens: whitespace splits the query.
         assert_eq!(titles("/drop"), vec!["boom"]);
         assert_eq!(titles("#debug !").len(), 0);
+    }
+
+    #[test]
+    fn multiline_snippets_get_accent_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("one.snip"),
+            "---\ntitle: one\n---\necho hi\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("many.snip"),
+            "---\ntitle: many\n---\necho a\necho b\n",
+        )
+        .unwrap();
+
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let rows: Vec<(String, bool)> = (0..source.total())
+            .map(|i| {
+                let row = source.row(i);
+                (row.title, row.accent)
+            })
+            .collect();
+        assert!(rows.contains(&("many".to_string(), true)));
+        assert!(rows.contains(&("one".to_string(), false)));
     }
 
     #[test]

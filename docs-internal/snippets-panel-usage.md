@@ -6,7 +6,7 @@
 > 本文件只讲**怎么用、怎么配**，照抄即可用。
 
 面板一句话：一个**居中的浮层**，左边是可搜索的片段列表，右边是选中片段的完整预览，
-回车把正文插进当前 pane。
+回车把正文插进当前 pane。列表里多行片段的标题是浅蓝色，单行是普通颜色。
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -237,6 +237,7 @@ config.snippet_panel = {
   selection_bg = '#3a3a4d',  -- 选中条底色
   selection_fg = '#f0f0f0',  -- 选中条文字色
   match_fg = '#ffd75f',      -- 搜索命中高亮色
+  multiline_fg = '#7fd0ff',  -- 多行片段标题色
   footer_fg = '#8bd8ff',     -- 底部按键提示颜色
 
   -- 预览
@@ -346,6 +347,7 @@ config.snippet_panel = {
   bg = '#000000',
   selection_bg = '#3a3a4d',
   match_fg = '#ffd75f',
+  multiline_fg = '#7fd0ff',
   footer_fg = '#8bd8ff',
   preview_meta = true,
   preview_wrap = false,
