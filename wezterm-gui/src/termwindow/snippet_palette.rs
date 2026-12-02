@@ -22,7 +22,8 @@
 //! presses, which are unreliable across soft-wrap and wide characters.
 use crate::overlay::selector::{matcher_pattern, matcher_score};
 use crate::termwindow::list_preview::{
-    display_width, truncate_to_width, AcceptCtx, ListPreviewSource, ListRowText, PreviewLine, Span,
+    display_width, truncate_to_width, AcceptCtx, InputMode, ListPreviewSource, ListRowText,
+    PreviewLine, Span,
 };
 use frecency::Frecency;
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,10 @@ pub struct Snippet {
     /// Body as written, with the placeholder still in place.  Used by the
     /// preview so the landing spot is visible.
     pub display_text: String,
+    /// Body with `#|` comment lines removed but the placeholder still in
+    /// place.  Inserted when `placeholder = false`: comments must never reach
+    /// the pane.
+    pub insert_display_text: String,
     /// Number of characters between the placeholder and the end of the line.
     /// `None` when the snippet has no placeholder, is multi-line, or the
     /// feature is disabled.
@@ -104,15 +109,23 @@ impl Snippet {
         }
 
         for line in self.display_text.lines() {
+            // A comment line stays dim across all of its wrapped segments.
+            let is_comment = is_comment_line(line);
             if wrap {
                 for part in wrap_line(line, width) {
-                    out.push(Self::placeholder_spans(&part, width));
+                    out.push(if is_comment {
+                        vec![Span::dim(part)]
+                    } else {
+                        Self::placeholder_spans(&part, 0)
+                    });
                 }
             } else {
-                out.push(Self::placeholder_spans(
-                    &truncate_to_width(line, width),
-                    width,
-                ));
+                let part = truncate_to_width(line, width);
+                out.push(if is_comment {
+                    vec![Span::dim(part)]
+                } else {
+                    Self::placeholder_spans(&part, 0)
+                });
             }
         }
         out
@@ -376,20 +389,44 @@ fn extract_placeholder(text: &str) -> (String, String, Option<usize>) {
     (removed, text.to_string(), Some(after.chars().count()))
 }
 
+/// A body line that exists only for the human reader.  `#|` was chosen over
+/// `#`/`--`/`//` so a real comment in the target language is still inserted.
+fn is_comment_line(line: &str) -> bool {
+    line.trim_start().starts_with("#|")
+}
+
+/// Split a body into `(preview text, insert text)`: comment lines stay in the
+/// preview but are dropped from what is inserted.
+fn split_comment_lines(body: &str) -> (String, String) {
+    let mut display = Vec::new();
+    let mut insert = Vec::new();
+    for line in body.lines() {
+        display.push(line);
+        if !is_comment_line(line) {
+            insert.push(line);
+        }
+    }
+    (
+        display.join("\n"),
+        insert.join("\n").trim_end_matches('\n').to_string(),
+    )
+}
+
 fn parse_file(dir: &Path, rel: &str) -> Option<Snippet> {
     let abs_path = dir.join(rel);
     let body = std::fs::read_to_string(&abs_path).ok()?;
     let (meta, raw_text) = split_front_matter(&body);
     // Keep blank lines inside the body, but drop a trailing newline.
     let raw_text = raw_text.trim_end_matches('\n').to_string();
-    if raw_text.trim().is_empty() {
-        // A snippet with no body is not usable: skip it entirely, otherwise it
-        // shows up as an untitled empty row.
+    let (display_text, insert_display_text) = split_comment_lines(&raw_text);
+    if insert_display_text.trim().is_empty() {
+        // A snippet with no insertable body is not usable: skip it entirely,
+        // otherwise it shows up as an untitled empty row.
         return None;
     }
 
-    let is_multiline = raw_text.contains('\n');
-    let (text, display_text, chars_after) = extract_placeholder(&raw_text);
+    let is_multiline = insert_display_text.contains('\n');
+    let (text, _, chars_after) = extract_placeholder(&insert_display_text);
 
     Some(Snippet {
         abs_path,
@@ -406,16 +443,27 @@ fn parse_file(dir: &Path, rel: &str) -> Option<Snippet> {
         pin: meta.pin.unwrap_or(false),
         text,
         display_text,
+        insert_display_text,
         chars_after,
         is_multiline,
     })
 }
 
+/// Maximum directory depth for the folder picker.  `scan()` keeps files up to
+/// depth 4, so a folder at depth 4 would hide a moved file.
+const FOLDER_MAX_DEPTH: usize = 3;
+/// `.trash/` adds one path level to every moved snippet.
+const TRASH_MAX_DEPTH: usize = 5;
+
 /// Read every snippet under `dir`.  Directories such as `.trash/` are skipped.
 pub fn scan(dir: &Path) -> Vec<Snippet> {
+    scan_depth(dir, 4)
+}
+
+fn scan_depth(dir: &Path, max_depth: usize) -> Vec<Snippet> {
     let mut out = vec![];
     let walker = walkdir::WalkDir::new(dir)
-        .max_depth(4)
+        .max_depth(max_depth)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
@@ -439,6 +487,127 @@ pub fn scan(dir: &Path) -> Vec<Snippet> {
 
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     out
+}
+
+/// Real folders a snippet can be moved into, relative to the snippet dir.
+/// `""` is the root entry.
+fn scan_folders(dir: &Path) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let walker = walkdir::WalkDir::new(dir)
+        .min_depth(1)
+        .max_depth(FOLDER_MAX_DEPTH)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(dir) {
+            out.push(rel.to_string_lossy().to_string());
+        }
+    }
+
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Turn a title into a readable file name: CJK and alphanumerics are kept,
+/// everything else (spaces, `-`, `|`, quotes, slashes, ...) collapses to a
+/// single `-`.  Empty results let the caller fall back to a timestamp.
+fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            if pending_dash && !out.is_empty() {
+                out.push('-');
+            }
+            pending_dash = false;
+            out.push(ch);
+        } else {
+            pending_dash = true;
+        }
+    }
+    let truncated: String = out.chars().take(48).collect();
+    truncated.trim_end_matches('-').to_string()
+}
+
+/// Append `-2`, `-3`, ... before the extension until the path is free.
+fn unique_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "snippet".to_string());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut n = 2u32;
+    loop {
+        let candidate = path.with_file_name(format!("{stem}-{n}{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// True for the `inbox/1794896149.snip` names created by older versions.
+fn is_timestamp_stem(rel: &str) -> bool {
+    let stem = Path::new(rel)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    !stem.is_empty() && stem.len() <= 12 && stem.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The slug used when moving a numeric-timestamp file: its real front-matter
+/// title, else the first insertable body line, else empty (keep the name).
+fn snippet_file_slug(snippet: &Snippet) -> String {
+    if snippet.title != snippet.rel {
+        let slug = slugify(&snippet.title);
+        if !slug.is_empty() {
+            return slug;
+        }
+    }
+    snippet
+        .insert_display_text
+        .lines()
+        .find(|line| !line.trim().is_empty() && !is_comment_line(line))
+        .map(|line| slugify(line.trim()))
+        .unwrap_or_default()
+}
+
+/// Validate a folder typed into the picker; returns the normalized rel path.
+fn valid_new_folder(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.is_empty() || Path::new(input).is_absolute() {
+        return None;
+    }
+    let name = input.trim_matches('/');
+    if name.is_empty() {
+        return None;
+    }
+    for comp in Path::new(name).components() {
+        match comp {
+            std::path::Component::Normal(part) if !part.to_string_lossy().starts_with('.') => {}
+            _ => return None,
+        }
+    }
+    Some(name.to_string())
 }
 
 // ---------------------------------------------------------------------
@@ -610,18 +779,40 @@ fn score_snippet(snippet: &Snippet, terms: &[Term]) -> Option<u32> {
 // The source
 // ---------------------------------------------------------------------
 
+/// Which list the modal is showing.  `Snippets` always keeps the main scan so
+/// the folder picker can look up the item being moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum View {
+    Snippets,
+    Trash,
+    Folders { from_rel: String },
+}
+
+/// A management action waiting for the shared `Confirm` prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingAction {
+    Trash(String),
+    Purge(String),
+    EmptyTrash,
+}
+
 pub struct SnippetSource {
     dir: PathBuf,
     snippets: RefCell<Vec<Snippet>>,
+    trash_items: RefCell<Vec<Snippet>>,
+    folders: RefCell<Vec<String>>,
+    /// Last folder-picker query, used to label the "new folder" row.
+    folder_query: RefCell<String>,
     recents: RefCell<HashMap<String, f64>>,
     trash_enabled: bool,
-    /// Bumped whenever `snippets` changes, so the modal re-filters even when
-    /// the query string is unchanged.
+    view: RefCell<View>,
+    /// Bumped whenever the visible data changes, so the modal re-filters even
+    /// when the query string is unchanged.
     generation: RefCell<u64>,
     /// Body captured for a pending `Ctrl+N`, waiting for the title prompt.
     pending_body: RefCell<Option<String>>,
-    /// Snippet picked for a pending `Ctrl+D` confirmation.
-    pending_delete: RefCell<Option<String>>,
+    /// Management action picked for a pending `Confirm`.
+    pending_action: RefCell<Option<PendingAction>>,
     /// Which metadata field the pending prompt is editing.
     pending_meta: RefCell<Option<MetaField>>,
     /// The item the metadata edit applies to.
@@ -678,21 +869,58 @@ impl SnippetSource {
             .map(|r| (r.rel, r.frecency.score()))
             .collect();
         let snippets = scan(&dir);
+        let trash_items = scan_depth(&dir.join(".trash"), TRASH_MAX_DEPTH);
+        let folders = scan_folders(&dir);
         Self {
             dir,
             snippets: RefCell::new(snippets),
+            trash_items: RefCell::new(trash_items),
+            folders: RefCell::new(folders),
+            folder_query: RefCell::new(String::new()),
             recents: RefCell::new(recents),
             trash_enabled,
+            view: RefCell::new(View::Snippets),
             generation: RefCell::new(0),
             pending_body: RefCell::new(None),
-            pending_delete: RefCell::new(None),
+            pending_action: RefCell::new(None),
             pending_meta: RefCell::new(None),
             pending_meta_target: RefCell::new(None),
         }
     }
 
+    fn trash_dir(&self) -> PathBuf {
+        self.dir.join(".trash")
+    }
+
+    /// Switch lists and refresh everything.  Callers that also change the
+    /// query set `ctx.clear_query`; this only resets the data.
+    fn set_view(&self, view: View) {
+        *self.view.borrow_mut() = view;
+        self.rescan();
+    }
+
     fn bump_generation(&self) {
         *self.generation.borrow_mut() += 1;
+    }
+
+    /// Rename a frecency key after a move/restore so usage history survives.
+    fn rename_recent(&self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        let old_score = self.recents.borrow_mut().remove(old);
+        if let Some(score) = old_score {
+            self.recents.borrow_mut().insert(new.to_string(), score);
+        }
+        let mut recents = load_recents();
+        if let Some(recent) = recents.iter_mut().find(|r| r.rel == old) {
+            recent.rel = new.to_string();
+            if let Ok(json) = serde_json::to_string(&recents) {
+                if let Err(err) = std::fs::write(recent_file_name(), json) {
+                    log::error!("snippet: failed to rewrite frecency: {err:#}");
+                }
+            }
+        }
     }
 
     fn start_metadata_prompt(&self, ctx: &mut AcceptCtx, idx: usize) {
@@ -799,12 +1027,12 @@ impl SnippetSource {
             log::error!("snippet: create inbox: {err:#}");
             return None;
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let name = format!("{stamp}.snip");
-        let path = inbox.join(&name);
+        let mut slug = slugify(title);
+        if slug.is_empty() {
+            slug = now_secs().to_string();
+        }
+        let path = unique_path(inbox.join(format!("{slug}.snip")));
+        let name = path.file_name()?.to_string_lossy().to_string();
         let quoted = title.replace('"', "'");
         let body = body.trim_end();
         if body.trim().is_empty() {
@@ -822,15 +1050,12 @@ impl SnippetSource {
 
     pub fn trash(&self, rel: &str) -> anyhow::Result<PathBuf> {
         let from = self.dir.join(rel);
-        let mut to = self.dir.join(".trash").join(rel);
+        let mut to = self.trash_dir().join(rel);
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)?;
         }
         if to.exists() {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let stamp = now_secs();
             let file_name = to
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -841,25 +1066,108 @@ impl SnippetSource {
         self.rescan();
         Ok(to)
     }
-}
 
-impl ListPreviewSource for SnippetSource {
-    fn source_name(&self) -> &str {
-        "snippets"
+    /// Where a snippet would land, and whether it gets auto-renamed.
+    ///
+    /// Returns `(new_rel, renamed, noop)`.  `noop` means it is already in the
+    /// chosen folder with the name it would keep.
+    fn plan_move(&self, from_rel: &str, folder_rel: &str) -> Option<(String, bool, bool)> {
+        let snippet = self
+            .snippets
+            .borrow()
+            .iter()
+            .find(|s| s.rel == from_rel)
+            .cloned()
+            .or_else(|| parse_file(&self.dir, from_rel))?;
+        let file_name = Path::new(from_rel)
+            .file_name()?
+            .to_string_lossy()
+            .to_string();
+        let mut name = file_name.clone();
+        if is_timestamp_stem(from_rel) {
+            let slug = snippet_file_slug(&snippet);
+            if !slug.is_empty() {
+                let ext = Path::new(&file_name)
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
+                name = format!("{slug}{ext}");
+            }
+        }
+        let renamed = name != file_name;
+        let candidate_rel = if folder_rel.is_empty() {
+            name
+        } else {
+            format!("{folder_rel}/{name}")
+        };
+        if candidate_rel == from_rel {
+            return Some((from_rel.to_string(), renamed, true));
+        }
+        let dest = unique_path(self.dir.join(&candidate_rel));
+        let new_rel = dest
+            .strip_prefix(&self.dir)
+            .ok()?
+            .to_string_lossy()
+            .to_string();
+        Some((new_rel, renamed, false))
     }
 
-    fn rescan(&self) {
-        *self.snippets.borrow_mut() = scan(&self.dir);
-        self.bump_generation();
+    fn move_snippet(
+        &self,
+        from_rel: &str,
+        folder_rel: &str,
+    ) -> anyhow::Result<(String, bool, bool)> {
+        let (new_rel, renamed, noop) = self
+            .plan_move(from_rel, folder_rel)
+            .ok_or_else(|| anyhow::anyhow!("snippet not found: {from_rel}"))?;
+        if noop {
+            return Ok((new_rel, renamed, true));
+        }
+        std::fs::create_dir_all(self.dir.join(folder_rel))?;
+        std::fs::rename(self.dir.join(from_rel), self.dir.join(&new_rel))?;
+        self.rename_recent(from_rel, &new_rel);
+        Ok((new_rel, renamed, false))
     }
 
-    fn generation(&self) -> u64 {
-        *self.generation.borrow()
+    fn restore(&self, rel: &str) -> anyhow::Result<String> {
+        let from = self.trash_dir().join(rel);
+        let dest = unique_path(self.dir.join(rel));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&from, &dest)?;
+        let new_rel = dest.strip_prefix(&self.dir)?.to_string_lossy().to_string();
+        self.rename_recent(rel, &new_rel);
+        Ok(new_rel)
     }
 
-    fn filter(&self, query: &str) -> Vec<usize> {
+    fn purge(&self, rel: &str) -> anyhow::Result<()> {
+        let path = self.trash_dir().join(rel);
+        std::fs::remove_file(&path)?;
+        let trash_root = self.trash_dir();
+        let mut parent = path.parent().map(Path::to_path_buf);
+        while let Some(dir) = parent {
+            if dir == trash_root || !dir.starts_with(&trash_root) {
+                break;
+            }
+            if std::fs::remove_dir(&dir).is_err() {
+                break;
+            }
+            parent = dir.parent().map(Path::to_path_buf);
+        }
+        Ok(())
+    }
+
+    fn empty_trash(&self) -> anyhow::Result<()> {
+        match std::fs::remove_dir_all(self.trash_dir()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn filter_snippets(&self, snippets: &[Snippet], query: &str) -> Vec<usize> {
         let terms = parse_query(query);
-        let snippets = self.snippets.borrow();
         let recents = self.recents.borrow();
 
         let mut scored: Vec<(usize, u32)> = snippets
@@ -898,15 +1206,38 @@ impl ListPreviewSource for SnippetSource {
         scored.into_iter().map(|(idx, _)| idx).collect()
     }
 
-    fn total(&self) -> usize {
-        self.snippets.borrow().len()
+    fn filter_folders(&self, query: &str) -> Vec<usize> {
+        let folders = self.folders.borrow();
+        let pattern = if query.trim().is_empty() {
+            None
+        } else {
+            Some(matcher_pattern(query))
+        };
+        let mut out = Vec::new();
+        for (idx, rel) in folders.iter().enumerate() {
+            let label = if rel.is_empty() {
+                "(root)"
+            } else {
+                rel.as_str()
+            };
+            let hit = match &pattern {
+                None => true,
+                Some(pattern) => matcher_score(pattern, label).is_some(),
+            };
+            if hit {
+                out.push(idx);
+            }
+        }
+        out.push(folders.len());
+        out
     }
 
-    fn row(&self, idx: usize) -> ListRowText {
-        let snippets = self.snippets.borrow();
+    fn snippet_row(snippets: &[Snippet], idx: usize, trash: bool) -> ListRowText {
         match snippets.get(idx) {
             Some(snippet) => ListRowText {
-                gutter: if snippet.danger {
+                gutter: if trash {
+                    "↩".to_string()
+                } else if snippet.danger {
                     "!".to_string()
                 } else if snippet.pin {
                     "*".to_string()
@@ -929,27 +1260,119 @@ impl ListPreviewSource for SnippetSource {
         }
     }
 
-    fn preview_lines(
-        &self,
-        idx: usize,
-        width: usize,
-        wrap: bool,
-        show_meta: bool,
-    ) -> Vec<PreviewLine> {
-        match self.snippets.borrow().get(idx) {
-            Some(snippet) => snippet.preview_lines(width, wrap, show_meta),
-            None => vec![],
+    fn folder_row(&self, idx: usize) -> ListRowText {
+        let current = match &*self.view.borrow() {
+            View::Folders { from_rel } => dir_of(from_rel).to_string(),
+            _ => String::new(),
+        };
+        let folders = self.folders.borrow();
+        if idx < folders.len() {
+            let rel = &folders[idx];
+            ListRowText {
+                gutter: "▸".to_string(),
+                title: if rel.is_empty() {
+                    "(root)".to_string()
+                } else {
+                    rel.clone()
+                },
+                accent: false,
+                badges: if *rel == current {
+                    "current".to_string()
+                } else {
+                    String::new()
+                },
+            }
+        } else {
+            ListRowText {
+                gutter: "+".to_string(),
+                title: "+ new folder…".to_string(),
+                accent: false,
+                badges: String::new(),
+            }
         }
     }
 
-    fn accept(&self, ctx: &mut AcceptCtx, idx: usize, exec: bool) {
+    fn folder_preview(&self, idx: usize, from_rel: &str, width: usize) -> Vec<PreviewLine> {
+        let folders = self.folders.borrow();
+        let folder = folders.get(idx).cloned();
+        drop(folders);
+
+        let mut out = Vec::new();
+        if let Some(folder) = folder {
+            let label = if folder.is_empty() {
+                "(root)".to_string()
+            } else {
+                folder.clone()
+            };
+            out.push(vec![Span::dim(truncate_to_width(
+                &format!("move {from_rel}"),
+                width,
+            ))]);
+            match self.plan_move(from_rel, &folder) {
+                Some((_dest, _renamed, true)) => {
+                    out.push(vec![Span::normal(truncate_to_width(
+                        &format!("→ already in {label}"),
+                        width,
+                    ))]);
+                }
+                Some((dest, renamed, _)) => {
+                    out.push(vec![Span::normal(truncate_to_width(
+                        &format!("→ {dest}"),
+                        width,
+                    ))]);
+                    if renamed {
+                        out.push(vec![Span::dim(truncate_to_width(
+                            "renames the numeric timestamp file",
+                            width,
+                        ))]);
+                    }
+                }
+                None => out.push(vec![Span::dim("snippet not found")]),
+            }
+        } else {
+            let query = self.folder_query.borrow().clone();
+            match valid_new_folder(&query) {
+                Some(name) => {
+                    out.push(vec![Span::dim(truncate_to_width(
+                        &format!("create folder {name}"),
+                        width,
+                    ))]);
+                    if let Some((dest, renamed, _)) = self.plan_move(from_rel, &name) {
+                        out.push(vec![Span::normal(truncate_to_width(
+                            &format!("→ {dest}"),
+                            width,
+                        ))]);
+                        if renamed {
+                            out.push(vec![Span::dim(truncate_to_width(
+                                "renames the numeric timestamp file",
+                                width,
+                            ))]);
+                        }
+                    }
+                }
+                None if query.trim().is_empty() => {
+                    out.push(vec![Span::dim(truncate_to_width(
+                        "type a folder name, or enter to open the prompt",
+                        width,
+                    ))]);
+                }
+                None => out.push(vec![Span::dim(truncate_to_width(
+                    "invalid folder name (no absolute paths or dot components)",
+                    width,
+                ))]),
+            }
+        }
+        out
+    }
+
+    fn accept_snippet(&self, ctx: &mut AcceptCtx, idx: usize, exec: bool) {
         if let Some(snippet) = self.snippet(idx) {
             let placeholder_enabled = ctx.placeholder;
             let snippet = if !placeholder_enabled {
-                // Insert the body exactly as written, marker included.
+                // Insert the body as written but without `#|` comments.
                 let mut s = snippet;
                 if s.chars_after.is_some() {
-                    s.text = s.display_text.clone();
+                    s.text = s.insert_display_text.clone();
                     s.chars_after = None;
                 }
                 s
@@ -959,6 +1382,180 @@ impl ListPreviewSource for SnippetSource {
             self.write_text(ctx, &snippet, exec);
         }
     }
+
+    fn accept_folder(&self, ctx: &mut AcceptCtx, from_rel: &str, idx: usize) {
+        let folders = self.folders.borrow().clone();
+        let query = ctx.query.trim().to_string();
+        let folder = if idx < folders.len() {
+            folders[idx].clone()
+        } else if query.is_empty() {
+            ctx.prompt_for(
+                "new folder name (esc to cancel)".to_string(),
+                String::new(),
+                None,
+            );
+            ctx.stay_open = true;
+            return;
+        } else {
+            match valid_new_folder(&query) {
+                Some(name) => name,
+                None => {
+                    ctx.notify_inline("invalid folder name: no absolute paths or dot components");
+                    ctx.stay_open = true;
+                    return;
+                }
+            }
+        };
+
+        match self.move_snippet(from_rel, &folder) {
+            Ok((new_rel, renamed, noop)) => {
+                self.set_view(View::Snippets);
+                if let Some(pos) = self.snippets.borrow().iter().position(|s| s.rel == new_rel) {
+                    ctx.select_request = Some(pos);
+                }
+                ctx.clear_query = true;
+                ctx.stay_open = true;
+                let msg = if noop {
+                    format!("already in {new_rel}")
+                } else if renamed {
+                    format!("moved to {new_rel} (renamed)")
+                } else {
+                    format!("moved to {new_rel}")
+                };
+                ctx.notify_inline(msg);
+            }
+            Err(err) => {
+                ctx.notify_inline(format!("move failed: {err:#}"));
+                ctx.stay_open = true;
+            }
+        }
+    }
+
+    fn folder_prompt_accept(&self, ctx: &mut AcceptCtx, from_rel: &str, text: &str) {
+        let name = match valid_new_folder(text) {
+            Some(name) => name,
+            None => {
+                ctx.notify_inline("invalid folder name: no absolute paths or dot components");
+                ctx.prompt_for(
+                    "new folder name (esc to cancel)".to_string(),
+                    text.to_string(),
+                    None,
+                );
+                return;
+            }
+        };
+        match self.move_snippet(from_rel, &name) {
+            Ok((new_rel, renamed, noop)) => {
+                self.set_view(View::Snippets);
+                if let Some(pos) = self.snippets.borrow().iter().position(|s| s.rel == new_rel) {
+                    ctx.select_request = Some(pos);
+                }
+                ctx.clear_query = true;
+                let msg = if noop {
+                    format!("already in {new_rel}")
+                } else if renamed {
+                    format!("moved to {new_rel} (renamed)")
+                } else {
+                    format!("moved to {new_rel}")
+                };
+                ctx.notify_inline(msg);
+            }
+            Err(err) => ctx.notify_inline(format!("move failed: {err:#}")),
+        }
+    }
+}
+
+impl ListPreviewSource for SnippetSource {
+    fn source_name(&self) -> &str {
+        match &*self.view.borrow() {
+            View::Snippets => "snippets",
+            View::Trash => "trash",
+            View::Folders { .. } => "move to",
+        }
+    }
+
+    fn rescan(&self) {
+        *self.snippets.borrow_mut() = scan(&self.dir);
+        *self.trash_items.borrow_mut() = scan_depth(&self.trash_dir(), TRASH_MAX_DEPTH);
+        *self.folders.borrow_mut() = scan_folders(&self.dir);
+        self.bump_generation();
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.borrow()
+    }
+
+    fn filter(&self, query: &str) -> Vec<usize> {
+        match &*self.view.borrow() {
+            View::Snippets => self.filter_snippets(&self.snippets.borrow(), query),
+            View::Trash => self.filter_snippets(&self.trash_items.borrow(), query),
+            View::Folders { .. } => {
+                *self.folder_query.borrow_mut() = query.to_string();
+                self.filter_folders(query)
+            }
+        }
+    }
+
+    fn total(&self) -> usize {
+        match &*self.view.borrow() {
+            View::Snippets => self.snippets.borrow().len(),
+            View::Trash => self.trash_items.borrow().len(),
+            View::Folders { .. } => self.folders.borrow().len() + 1,
+        }
+    }
+
+    fn row(&self, idx: usize) -> ListRowText {
+        match &*self.view.borrow() {
+            View::Snippets => Self::snippet_row(&self.snippets.borrow(), idx, false),
+            View::Trash => Self::snippet_row(&self.trash_items.borrow(), idx, true),
+            View::Folders { .. } => self.folder_row(idx),
+        }
+    }
+
+    fn preview_lines(
+        &self,
+        idx: usize,
+        width: usize,
+        wrap: bool,
+        show_meta: bool,
+    ) -> Vec<PreviewLine> {
+        match &*self.view.borrow() {
+            View::Snippets => match self.snippets.borrow().get(idx) {
+                Some(snippet) => snippet.preview_lines(width, wrap, show_meta),
+                None => vec![],
+            },
+            View::Trash => match self.trash_items.borrow().get(idx) {
+                Some(snippet) => snippet.preview_lines(width, wrap, show_meta),
+                None => vec![],
+            },
+            View::Folders { from_rel } => self.folder_preview(idx, from_rel, width),
+        }
+    }
+
+    fn accept(&self, ctx: &mut AcceptCtx, idx: usize, exec: bool) {
+        let view = self.view.borrow().clone();
+        match view {
+            View::Snippets => self.accept_snippet(ctx, idx, exec),
+            View::Trash => {
+                let rel = match self.trash_items.borrow().get(idx) {
+                    Some(snippet) => snippet.rel.clone(),
+                    None => return,
+                };
+                match self.restore(&rel) {
+                    Ok(new_rel) => {
+                        self.rescan();
+                        ctx.stay_open = true;
+                        ctx.notify_inline(format!("restored {new_rel}"));
+                    }
+                    Err(err) => {
+                        ctx.stay_open = true;
+                        ctx.notify_inline(format!("restore failed: {err:#}"));
+                    }
+                }
+            }
+            View::Folders { from_rel } => self.accept_folder(ctx, &from_rel, idx),
+        }
+    }
     fn custom_key(
         &self,
         ctx: &mut AcceptCtx,
@@ -966,8 +1563,99 @@ impl ListPreviewSource for SnippetSource {
         key: KeyCode,
         mods: KeyModifiers,
     ) -> bool {
+        let view = self.view.borrow().clone();
         match (key, mods) {
-            (KeyCode::Char('n'), KeyModifiers::CTRL) => {
+            // Alt+M: open/close the folder picker for the selected snippet.
+            (KeyCode::Char('m'), KeyModifiers::ALT) => {
+                match &view {
+                    View::Snippets => {
+                        let idx = match idx {
+                            Some(idx) => idx,
+                            None => {
+                                ctx.notify_inline("select a snippet to move first");
+                                return true;
+                            }
+                        };
+                        let snippet = match self.snippet(idx) {
+                            Some(snippet) => snippet,
+                            None => return true,
+                        };
+                        self.set_view(View::Folders {
+                            from_rel: snippet.rel,
+                        });
+                        ctx.clear_query = true;
+                    }
+                    View::Folders { from_rel } => {
+                        let from_rel = from_rel.clone();
+                        self.set_view(View::Snippets);
+                        if let Some(pos) = self
+                            .snippets
+                            .borrow()
+                            .iter()
+                            .position(|s| s.rel == from_rel)
+                        {
+                            ctx.select_request = Some(pos);
+                        }
+                        ctx.clear_query = true;
+                    }
+                    View::Trash => ctx.notify_inline("move is only available in the snippet list"),
+                }
+                true
+            }
+            // Alt+D: toggle the trash view.
+            (KeyCode::Char('d'), KeyModifiers::ALT) => {
+                if !self.trash_enabled {
+                    ctx.notify_inline("trash is disabled (snippet_panel.enable_trash = false)");
+                    return true;
+                }
+                match &view {
+                    View::Snippets => {
+                        self.set_view(View::Trash);
+                        ctx.clear_query = true;
+                    }
+                    View::Trash => {
+                        self.set_view(View::Snippets);
+                        ctx.clear_query = true;
+                    }
+                    View::Folders { from_rel } => {
+                        let from_rel = from_rel.clone();
+                        self.set_view(View::Snippets);
+                        if let Some(pos) = self
+                            .snippets
+                            .borrow()
+                            .iter()
+                            .position(|s| s.rel == from_rel)
+                        {
+                            ctx.select_request = Some(pos);
+                        }
+                        ctx.clear_query = true;
+                    }
+                }
+                true
+            }
+            // Alt+E: empty the trash (only meaningful in the trash view).
+            (KeyCode::Char('e'), KeyModifiers::ALT) => {
+                if !self.trash_enabled {
+                    ctx.notify_inline("trash is disabled (snippet_panel.enable_trash = false)");
+                    return true;
+                }
+                if !matches!(&view, View::Trash) {
+                    return true;
+                }
+                let n = self.trash_items.borrow().len();
+                if n == 0 {
+                    ctx.notify_inline("trash is already empty");
+                    return true;
+                }
+                *self.pending_action.borrow_mut() = Some(PendingAction::EmptyTrash);
+                ctx.request_mode(InputMode::Confirm {
+                    prompt: format!(
+                        "permanently delete everything under .trash/? ({n} snippets, y to confirm)"
+                    ),
+                });
+                true
+            }
+            (KeyCode::Char('n'), KeyModifiers::CTRL) if matches!(&view, View::Snippets) => {
                 let body = match ctx.term_window.get_active_pane_or_overlay() {
                     Some(pane) => ctx.term_window.selection_text(&pane),
                     None => String::new(),
@@ -995,21 +1683,45 @@ impl ListPreviewSource for SnippetSource {
                     ctx.notify_inline("delete is disabled (snippet_panel.enable_trash = false)");
                     return true;
                 }
-                let idx = match idx {
-                    Some(idx) => idx,
-                    None => return true,
-                };
-                let snippet = match self.snippet(idx) {
-                    Some(s) => s,
-                    None => return true,
-                };
-                *self.pending_delete.borrow_mut() = Some(snippet.rel.clone());
-                ctx.request_mode(crate::termwindow::list_preview::InputMode::Confirm {
-                    prompt: format!("move to .trash/ ? (y to confirm)  {}", snippet.title),
-                });
+                match &view {
+                    View::Snippets => {
+                        let idx = match idx {
+                            Some(idx) => idx,
+                            None => return true,
+                        };
+                        let snippet = match self.snippet(idx) {
+                            Some(s) => s,
+                            None => return true,
+                        };
+                        *self.pending_action.borrow_mut() =
+                            Some(PendingAction::Trash(snippet.rel.clone()));
+                        ctx.request_mode(InputMode::Confirm {
+                            prompt: format!("move to .trash/ ? (y to confirm)  {}", snippet.title),
+                        });
+                    }
+                    View::Trash => {
+                        let idx = match idx {
+                            Some(idx) => idx,
+                            None => return true,
+                        };
+                        let snippet = match self.trash_items.borrow().get(idx) {
+                            Some(s) => s.clone(),
+                            None => return true,
+                        };
+                        *self.pending_action.borrow_mut() =
+                            Some(PendingAction::Purge(snippet.rel.clone()));
+                        ctx.request_mode(InputMode::Confirm {
+                            prompt: format!(
+                                "permanently delete? (y to confirm)  {}",
+                                snippet.title
+                            ),
+                        });
+                    }
+                    View::Folders { .. } => {}
+                }
                 true
             }
-            (KeyCode::Char('e'), KeyModifiers::CTRL) => {
+            (KeyCode::Char('e'), KeyModifiers::CTRL) if matches!(&view, View::Snippets) => {
                 let idx = match idx {
                     Some(idx) => idx,
                     None => return true,
@@ -1062,7 +1774,7 @@ impl ListPreviewSource for SnippetSource {
                 ctx.request_close();
                 true
             }
-            (KeyCode::Char('t'), KeyModifiers::CTRL) => {
+            (KeyCode::Char('t'), KeyModifiers::CTRL) if matches!(&view, View::Snippets) => {
                 let idx = match idx {
                     Some(idx) => idx,
                     None => return true,
@@ -1070,6 +1782,11 @@ impl ListPreviewSource for SnippetSource {
                 self.start_metadata_prompt(ctx, idx);
                 true
             }
+            // Snippet-management keys only exist in the snippet list; swallow
+            // them elsewhere instead of leaking them into the search box.
+            (KeyCode::Char('n'), KeyModifiers::CTRL)
+            | (KeyCode::Char('e'), KeyModifiers::CTRL)
+            | (KeyCode::Char('t'), KeyModifiers::CTRL) => true,
             _ => false,
         }
     }
@@ -1103,6 +1820,13 @@ impl ListPreviewSource for SnippetSource {
                 }
                 None => ctx.notify_inline("could not create the snippet"),
             }
+            return;
+        }
+
+        // A prompt started from the folder picker's "new folder" row.
+        let view = self.view.borrow().clone();
+        if let View::Folders { from_rel } = view {
+            self.folder_prompt_accept(ctx, &from_rel, text);
             return;
         }
 
@@ -1141,24 +1865,57 @@ impl ListPreviewSource for SnippetSource {
     }
 
     fn confirm(&self, ctx: &mut AcceptCtx, _idx: usize) {
-        let rel = match self.pending_delete.borrow_mut().take() {
-            Some(rel) => rel,
+        let action = match self.pending_action.borrow_mut().take() {
+            Some(action) => action,
             None => return,
         };
-        match self.trash(&rel) {
-            Ok(path) => ctx.notify_inline(format!("moved to {}", path.display())),
-            Err(err) => ctx.notify_inline(format!("delete failed: {err:#}")),
+        match action {
+            PendingAction::Trash(rel) => match self.trash(&rel) {
+                Ok(path) => ctx.notify_inline(format!("moved to {}", path.display())),
+                Err(err) => ctx.notify_inline(format!("delete failed: {err:#}")),
+            },
+            PendingAction::Purge(rel) => {
+                match self.purge(&rel) {
+                    Ok(()) => ctx.notify_inline(format!("deleted {rel}")),
+                    Err(err) => ctx.notify_inline(format!("delete failed: {err:#}")),
+                }
+                self.rescan();
+            }
+            PendingAction::EmptyTrash => {
+                match self.empty_trash() {
+                    Ok(()) => ctx.notify_inline("trash emptied"),
+                    Err(err) => ctx.notify_inline(format!("empty failed: {err:#}")),
+                }
+                self.rescan();
+            }
         }
     }
 
     fn footer(&self) -> String {
-        // One line by default; press Ctrl+H for the rest.
-        "enter insert  ^enter run  ^e edit  ^w del-word  ^u clear  ^h=keys  ^i=meta  esc close"
-            .to_string()
+        match &*self.view.borrow() {
+            View::Snippets => {
+                "enter insert  ^enter run  alt+m move  alt+d trash  ^e edit  ^h=keys  esc close"
+                    .to_string()
+            }
+            View::Trash => {
+                "enter restore  ^d purge  alt+e empty  alt+d back  ^r rescan".to_string()
+            }
+            View::Folders { .. } => "enter move  type to filter  alt+m back  esc close".to_string(),
+        }
     }
 
     fn help_text(&self) -> &str {
-        "arrows select  alt+1..9 nth  ^n new  ^d delete  ^t edit-meta  ^r rescan  ^j/^k scroll  alt+w wrap  pgup/pgdn page"
+        match &*self.view.borrow() {
+            View::Snippets => {
+                "arrows select  alt+1..9 nth  ^n new  alt+m move  alt+d trash  ^d delete  ^e edit  ^t edit-meta  ^r rescan  ^j/^k scroll  alt+w wrap  pgup/pgdn page"
+            }
+            View::Trash => {
+                "enter restore  ^d purge  alt+e empty  alt+d back  ^r rescan  ^j/^k scroll"
+            }
+            View::Folders { .. } => {
+                "enter move  arrows select  type filter  alt+m back  ^r rescan"
+            }
+        }
     }
 
     fn preview_override(
@@ -1196,6 +1953,7 @@ impl ListPreviewSource for SnippetSource {
             danger: false,
             pin: false,
             display_text: body.clone(),
+            insert_display_text: body.clone(),
             text: body.clone(),
             chars_after: None,
             is_multiline: body.contains('\n'),
@@ -1381,5 +2139,289 @@ mod tests {
         assert!(!dir.path().join("a.snip").exists());
         // hidden directory is not scanned
         assert_eq!(source.total(), 0);
+    }
+
+    #[test]
+    fn slugify_collapses_separators_and_keeps_cjk() {
+        assert_eq!(slugify("查看 pod | 详情"), "查看-pod-详情");
+        assert_eq!(
+            slugify("kubectl -n foo | grep \"x\""),
+            "kubectl-n-foo-grep-x"
+        );
+        assert_eq!(slugify("a  ||  b"), "a-b");
+        assert_eq!(slugify("---"), "");
+        assert_eq!(slugify("   "), "");
+        assert_eq!(slugify("_keep_"), "_keep_");
+        let slug = slugify(&"a".repeat(200));
+        assert_eq!(slug.chars().count(), 48);
+        assert!(!slug.ends_with('-'));
+    }
+
+    #[test]
+    fn create_uses_slug_and_collision_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let rel = source.create("查看 pod | 详情", "kubectl get pod").unwrap();
+        assert_eq!(rel, "inbox/查看-pod-详情.snip");
+        assert!(dir.path().join("inbox/查看-pod-详情.snip").exists());
+        let rel2 = source.create("查看 pod | 详情", "kubectl get pod").unwrap();
+        assert_eq!(rel2, "inbox/查看-pod-详情-2.snip");
+    }
+
+    #[test]
+    fn timestamp_stem_detection() {
+        assert!(is_timestamp_stem("inbox/1794896149.snip"));
+        assert!(is_timestamp_stem("123"));
+        assert!(!is_timestamp_stem("123-2.snip"));
+        assert!(!is_timestamp_stem("abc.snip"));
+        assert!(!is_timestamp_stem("inbox/1234567890123.snip"));
+    }
+
+    #[test]
+    fn move_renames_timestamp_into_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("inbox")).unwrap();
+        std::fs::write(
+            dir.path().join("inbox/1794896149.snip"),
+            "---\ntitle: 查看 pod\n---\nkubectl get pod\n",
+        )
+        .unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let (new_rel, renamed, noop) = source.move_snippet("inbox/1794896149.snip", "k8s").unwrap();
+        assert_eq!(new_rel, "k8s/查看-pod.snip");
+        assert!(renamed);
+        assert!(!noop);
+        assert!(dir.path().join("k8s/查看-pod.snip").exists());
+        assert!(!dir.path().join("inbox/1794896149.snip").exists());
+    }
+
+    #[test]
+    fn move_numeric_file_without_title_uses_first_body_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("inbox")).unwrap();
+        std::fs::write(
+            dir.path().join("inbox/1794896149.snip"),
+            "kubectl get pod\n#| note\n",
+        )
+        .unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let (new_rel, renamed, _) = source.move_snippet("inbox/1794896149.snip", "k8s").unwrap();
+        assert_eq!(new_rel, "k8s/kubectl-get-pod.snip");
+        assert!(renamed);
+    }
+
+    #[test]
+    fn move_keeps_name_and_collision_gets_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+        std::fs::write(dir.path().join("a/deploy.yaml"), "kind: A\n").unwrap();
+        std::fs::write(dir.path().join("b/deploy.yaml"), "kind: B\n").unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let (new_rel, renamed, noop) = source.move_snippet("a/deploy.yaml", "b").unwrap();
+        assert_eq!(new_rel, "b/deploy-2.yaml");
+        assert!(!renamed);
+        assert!(!noop);
+    }
+
+    #[test]
+    fn move_to_same_folder_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("k8s")).unwrap();
+        std::fs::write(dir.path().join("k8s/foo.snip"), "echo hi\n").unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let (new_rel, renamed, noop) = source.move_snippet("k8s/foo.snip", "k8s").unwrap();
+        assert_eq!(new_rel, "k8s/foo.snip");
+        assert!(!renamed);
+        assert!(noop);
+        assert!(!dir.path().join("k8s/foo-2.snip").exists());
+    }
+
+    #[test]
+    fn valid_new_folder_rejects_unsafe_paths() {
+        assert_eq!(valid_new_folder(" k8s "), Some("k8s".to_string()));
+        assert_eq!(valid_new_folder("ceph/rbd/"), Some("ceph/rbd".to_string()));
+        assert_eq!(valid_new_folder(""), None);
+        assert_eq!(valid_new_folder("."), None);
+        assert_eq!(valid_new_folder(".."), None);
+        assert_eq!(valid_new_folder("/abs"), None);
+        assert_eq!(valid_new_folder("a/.hidden"), None);
+    }
+
+    #[test]
+    fn scan_folders_excludes_hidden_and_too_deep() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("k8s/sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".trash/inbox")).unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b/c/d")).unwrap();
+        std::fs::create_dir_all(dir.path().join("inbox")).unwrap();
+        let folders = scan_folders(dir.path());
+        assert!(folders.contains(&String::new()));
+        assert!(folders.contains(&"k8s".to_string()));
+        assert!(folders.contains(&"k8s/sub".to_string()));
+        assert!(folders.contains(&"inbox".to_string()));
+        assert!(!folders.iter().any(|f| f.starts_with('.')));
+        // Depth 4 would put a moved file beyond scan()'s max_depth(4).
+        assert!(folders.contains(&"a/b/c".to_string()));
+        assert!(!folders.contains(&"a/b/c/d".to_string()));
+    }
+
+    #[test]
+    fn trash_scan_sees_depth_four_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b/c")).unwrap();
+        std::fs::write(dir.path().join("a/b/c/deep.snip"), "echo deep\n").unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        assert_eq!(source.total(), 1);
+        source.trash("a/b/c/deep.snip").unwrap();
+        source.set_view(View::Trash);
+        assert_eq!(source.total(), 1);
+    }
+
+    #[test]
+    fn trash_restore_purge_and_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.snip"), "echo a\n").unwrap();
+        std::fs::write(dir.path().join("b.snip"), "echo b\n").unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        source.trash("a.snip").unwrap();
+        source.trash("b.snip").unwrap();
+        source.set_view(View::Trash);
+        assert_eq!(source.total(), 2);
+
+        assert_eq!(source.restore("a.snip").unwrap(), "a.snip");
+        assert!(dir.path().join("a.snip").exists());
+        source.rescan();
+        assert_eq!(source.total(), 1);
+
+        // Restoring over an existing file must not overwrite it.
+        source.trash("a.snip").unwrap();
+        source.set_view(View::Trash);
+        std::fs::write(dir.path().join("a.snip"), "new a\n").unwrap();
+        assert_eq!(source.restore("a.snip").unwrap(), "a-2.snip");
+        assert!(dir.path().join("a-2.snip").exists());
+        source.rescan();
+
+        let rel = source.trash_items.borrow()[0].rel.clone();
+        source.purge(&rel).unwrap();
+        source.rescan();
+        assert_eq!(source.trash_items.borrow().len(), 0);
+
+        source.empty_trash().unwrap();
+        assert!(!source.trash_dir().exists());
+    }
+
+    #[test]
+    fn comment_lines_reach_preview_but_not_insert_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.snip"),
+            "---\ntitle: a\n---\nkubectl -n $|$ get pod\n  #| 宽格式\n#| 第二行注释\n",
+        )
+        .unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        {
+            let snippets = source.snippets.borrow();
+            let snippet = &snippets[0];
+            assert_eq!(snippet.text, "kubectl -n  get pod");
+            assert_eq!(snippet.insert_display_text, "kubectl -n $|$ get pod");
+            assert!(snippet.display_text.contains("#| 宽格式"));
+            assert_eq!(snippet.chars_after, Some(" get pod".chars().count()));
+            assert!(!snippet.is_multiline);
+        }
+        // Comments are not body-searchable.
+        assert!(source
+            .filter_snippets(&source.snippets.borrow(), "/宽格式")
+            .is_empty());
+    }
+
+    #[test]
+    fn indented_comment_lines_are_dim_in_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.snip"),
+            "---\ntitle: t\n---\napiVersion: v1\nspec:\n  #| note\n  accessModes:\n",
+        )
+        .unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let snippet = source.snippets.borrow()[0].clone();
+        let lines = snippet.preview_lines(80, false, false);
+        let comment = lines
+            .iter()
+            .find(|line| line.iter().any(|span| span.text.contains("#|")))
+            .expect("comment line in preview");
+        assert!(comment.iter().all(|span| span.dim), "{comment:?}");
+    }
+
+    #[test]
+    fn real_world_yaml_comments_are_dim_in_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.snip"),
+            "---\ntitle: \"pvc-tmp.yaml\"\n---\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: xsky-pvc-001\nspec:\n  #| 访问模式，块只能单节点挂载\n  accessModes:\n    - ReadWriteOnce\n  resources:\n    requests:\n      storage: 1Gi\n  #| 存储类\n  storageClassName: csi-iscsi-sc\n",
+        )
+        .unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let snippet = source.snippets.borrow()[0].clone();
+        let lines = snippet.preview_lines(80, false, false);
+        let comments: Vec<_> = lines
+            .iter()
+            .filter(|line| line.iter().any(|span| span.text.contains("#|")))
+            .collect();
+        assert_eq!(comments.len(), 2);
+        for comment in comments {
+            assert!(comment.iter().all(|span| span.dim), "{comment:?}");
+        }
+    }
+
+    #[test]
+    fn comment_lines_are_dim_in_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.snip"), "#| note\nkubectl get pod\n").unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let snippet = source.snippets.borrow()[0].clone();
+        let lines = snippet.preview_lines(80, false, false);
+        assert!(lines[0][0].dim);
+        assert!(!lines[1][0].dim);
+    }
+
+    #[test]
+    fn only_pipe_comments_are_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.snip"),
+            "echo hi\n# shell comment\n-- sql comment\n",
+        )
+        .unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let snippets = source.snippets.borrow();
+        assert!(snippets[0].text.contains("# shell comment"));
+        assert!(snippets[0].text.contains("-- sql comment"));
+    }
+
+    #[test]
+    fn comment_only_body_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.snip"), "#| only a note\n").unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        assert_eq!(source.total(), 0);
+    }
+
+    #[test]
+    fn folder_view_lists_root_folders_and_new_row() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("k8s")).unwrap();
+        std::fs::create_dir_all(dir.path().join("ceph")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".trash")).unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        source.set_view(View::Folders {
+            from_rel: "inbox/1794896149.snip".to_string(),
+        });
+        let all = source.filter("");
+        assert_eq!(source.total(), all.len());
+        assert_eq!(*all.last().unwrap(), source.folders.borrow().len());
+        let hits = source.filter("k8");
+        assert!(hits.iter().any(|&i| source.row(i).title == "k8s"));
+        assert_eq!(*hits.last().unwrap(), source.folders.borrow().len());
     }
 }

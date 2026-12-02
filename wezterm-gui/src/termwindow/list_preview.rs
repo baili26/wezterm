@@ -194,6 +194,15 @@ pub struct AcceptCtx<'a> {
     pub mode_request: Option<InputMode>,
     /// Set by the source when the modal should close after this key.
     pub close_requested: bool,
+    /// Set by the source to keep the modal open after Enter / Alt+digit /
+    /// double-click, which would otherwise close it unconditionally.
+    pub stay_open: bool,
+    /// Set by the source to clear the search box before `select_request` is
+    /// applied.  Used when switching between list views.
+    pub clear_query: bool,
+    /// The current search text, for sources that need it while handling an
+    /// accept (e.g. the folder picker's "new folder" row).
+    pub query: String,
     /// Set by the source to select a particular list item afterwards.
     pub select_request: Option<usize>,
     /// Message to render in the footer instead of the key hints.
@@ -1153,9 +1162,14 @@ impl Modal for ListPreviewModal {
                             if let Some(idx) = self.selected_index() {
                                 let mut ctx = self.accept_ctx(term_window);
                                 self.source.accept(&mut ctx, idx, false);
-                                flush_messages(&mut ctx);
+                                if self.apply_ctx_effects(&mut ctx, true) {
+                                    term_window.cancel_modal();
+                                } else {
+                                    term_window.invalidate_modal();
+                                }
+                            } else {
+                                term_window.cancel_modal();
                             }
-                            term_window.cancel_modal();
                             return Ok(());
                         }
                     } else {
@@ -1258,28 +1272,12 @@ impl Modal for ListPreviewModal {
                         let idx = target.unwrap_or(usize::MAX);
                         let mut ctx = self.accept_ctx(term_window);
                         self.source.accept_prompt(&mut ctx, idx, &text);
-                        if let Some(mode) = ctx.mode_request.take() {
-                            *self.mode.borrow_mut() = mode;
-                        }
-                        let close = ctx.close_requested;
-                        let select = ctx.select_request.take();
-                        let inline = ctx.inline_message.take();
-                        flush_messages(&mut ctx);
-                        if let Some(message) = inline {
-                            *self.transient.borrow_mut() =
-                                Some((message, std::time::Instant::now() + TRANSIENT_DURATION));
-                        } else {
-                            self.transient.borrow_mut().take();
-                        }
-                        self.element.borrow_mut().take();
-                        if let Some(idx) = select {
-                            self.refilter_and_select(idx);
-                        }
+                        let close = self.apply_ctx_effects(&mut ctx, false);
                         if close {
                             term_window.cancel_modal();
-                            return Ok(true);
+                        } else {
+                            term_window.invalidate_modal();
                         }
-                        term_window.invalidate_modal();
                         return Ok(true);
                     }
                     (KeyCode::LeftArrow, KeyModifiers::NONE) => {
@@ -1347,7 +1345,7 @@ impl Modal for ListPreviewModal {
                     if let Some(idx) = self.selected_index() {
                         let mut ctx = self.accept_ctx(term_window);
                         self.source.confirm(&mut ctx, idx);
-                        flush_messages(&mut ctx);
+                        self.apply_ctx_effects(&mut ctx, false);
                     }
                 }
                 self.element.borrow_mut().take();
@@ -1395,9 +1393,14 @@ impl Modal for ListPreviewModal {
                 if let Some(idx) = self.match_for_digit(c) {
                     let mut ctx = self.accept_ctx(term_window);
                     self.source.accept(&mut ctx, idx, false);
-                    flush_messages(&mut ctx);
+                    if self.apply_ctx_effects(&mut ctx, true) {
+                        term_window.cancel_modal();
+                    } else {
+                        term_window.invalidate_modal();
+                    }
+                } else {
+                    term_window.cancel_modal();
                 }
-                term_window.cancel_modal();
                 return Ok(true);
             }
             (KeyCode::Char('k'), KeyModifiers::CTRL) => self.scroll_preview(-1),
@@ -1428,9 +1431,14 @@ impl Modal for ListPreviewModal {
                 if let Some(idx) = self.selected_index() {
                     let mut ctx = self.accept_ctx(term_window);
                     self.source.accept(&mut ctx, idx, exec);
-                    flush_messages(&mut ctx);
+                    if self.apply_ctx_effects(&mut ctx, true) {
+                        term_window.cancel_modal();
+                    } else {
+                        term_window.invalidate_modal();
+                    }
+                } else {
+                    term_window.cancel_modal();
                 }
-                term_window.cancel_modal();
                 return Ok(true);
             }
             _ => {
@@ -1442,19 +1450,6 @@ impl Modal for ListPreviewModal {
                 let idx = self.selected_index();
                 let mut ctx = self.accept_ctx(term_window);
                 let handled = self.source.custom_key(&mut ctx, idx, key, mods);
-                if let Some(mode) = ctx.mode_request.take() {
-                    *self.mode.borrow_mut() = mode;
-                }
-                let close = ctx.close_requested;
-                let select = ctx.select_request.take();
-                let inline = ctx.inline_message.take();
-                flush_messages(&mut ctx);
-                if let Some(message) = inline {
-                    *self.transient.borrow_mut() =
-                        Some((message, std::time::Instant::now() + TRANSIENT_DURATION));
-                } else {
-                    self.transient.borrow_mut().take();
-                }
                 if !handled {
                     // Not a source command: type it into the query instead.
                     let mut text = self.selection.borrow().clone();
@@ -1472,11 +1467,7 @@ impl Modal for ListPreviewModal {
                     term_window.invalidate_modal();
                     return Ok(true);
                 }
-                if let Some(idx) = select {
-                    self.refilter_and_select(idx);
-                }
-                self.element.borrow_mut().take();
-                if close {
+                if self.apply_ctx_effects(&mut ctx, false) {
                     term_window.cancel_modal();
                     return Ok(true);
                 }
@@ -1785,9 +1776,47 @@ impl ListPreviewModal {
             urgent_messages: vec![],
             mode_request: None,
             close_requested: false,
+            stay_open: false,
+            clear_query: false,
+            query: self.selection.borrow().clone(),
             select_request: None,
             inline_message: None,
         }
+    }
+
+    /// Apply everything a source asked for while handling a key and report
+    /// whether the modal should close.
+    ///
+    /// `close_by_default` is true for keys that always dismiss the panel
+    /// (Enter, Alt+digit, double-click) and false for keys that already stay
+    /// open (custom keys, prompts, confirmations).  Sources that perform a
+    /// management action set `stay_open` to override the former.
+    fn apply_ctx_effects(&self, ctx: &mut AcceptCtx, close_by_default: bool) -> bool {
+        if let Some(mode) = ctx.mode_request.take() {
+            *self.mode.borrow_mut() = mode;
+        }
+        let close = ctx.close_requested || (close_by_default && !ctx.stay_open);
+        let select = ctx.select_request.take();
+        let inline = ctx.inline_message.take();
+        if ctx.clear_query {
+            // Must happen before refilter_and_select: the request is an index
+            // into the new (unfiltered) list.
+            *self.selection.borrow_mut() = String::new();
+            *self.selection_cursor.borrow_mut() = 0;
+            self.updated_input();
+        }
+        flush_messages(ctx);
+        if let Some(message) = inline {
+            *self.transient.borrow_mut() =
+                Some((message, std::time::Instant::now() + TRANSIENT_DURATION));
+        } else {
+            self.transient.borrow_mut().take();
+        }
+        self.element.borrow_mut().take();
+        if let Some(idx) = select {
+            self.refilter_and_select(idx);
+        }
+        close
     }
 }
 
@@ -1835,7 +1864,18 @@ impl ListPreviewModal {
                 };
             }
         }
-        let dim_fg = fg.mul_alpha(0.55);
+        // Text is painted without alpha blending, so `mul_alpha` alone does
+        // not dim anything.  Blend toward the panel background instead; this
+        // is what makes `#|` comments and metadata labels actually gray.
+        let blend = |color: LinearRgba, alpha: f32| {
+            LinearRgba(
+                color.0 * alpha + bg.0 * (1.0 - alpha),
+                color.1 * alpha + bg.1 * (1.0 - alpha),
+                color.2 * alpha + bg.2 * (1.0 - alpha),
+                1.0,
+            )
+        };
+        let dim_fg = blend(fg, 0.55);
         let colors = PanelColors {
             fg,
             dim_fg,
@@ -1844,8 +1884,8 @@ impl ListPreviewModal {
             sel_fg: cfg.selection_fg.to_linear(),
             sel_bg: cfg.selection_bg.to_linear(),
             bg,
-            border: fg.mul_alpha(0.45),
-            sep_fg: fg.mul_alpha(0.30),
+            border: blend(fg, 0.45),
+            sep_fg: blend(fg, 0.30),
         };
 
         let panel_cols = rect.cols;
@@ -2529,6 +2569,9 @@ mod tests {
             (KeyCode::Char('d'), KeyModifiers::CTRL),
             (KeyCode::Char('t'), KeyModifiers::CTRL),
             (KeyCode::Char('w'), KeyModifiers::ALT),
+            (KeyCode::Char('m'), KeyModifiers::ALT),
+            (KeyCode::Char('d'), KeyModifiers::ALT),
+            (KeyCode::Char('e'), KeyModifiers::ALT),
             (KeyCode::Char('1'), KeyModifiers::ALT),
             (KeyCode::Char('9'), KeyModifiers::ALT),
         ] {
@@ -2573,5 +2616,25 @@ mod tests {
         };
         assert_eq!(forward.ordered(), ((1, 2), (3, 4)));
         assert_eq!(backward.ordered(), ((1, 2), (3, 4)));
+    }
+
+    #[test]
+    fn highlight_keeps_comment_lines_dim() {
+        use crate::termwindow::snippet_palette::SnippetSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.snip"),
+            "---\ntitle: \"pvc-tmp.yaml\"\n---\napiVersion: v1\nspec:\n  #| 访问模式\n  name: xsky-pvc-001\n",
+        )
+        .unwrap();
+        let source = SnippetSource::new(dir.path().to_path_buf(), true, true);
+        let lines = source.preview_lines(0, 80, false, false);
+        let comment = lines
+            .iter()
+            .find(|line| line.iter().any(|span| span.text.contains("#|")))
+            .expect("comment line in preview");
+        let highlighted = ListPreviewModal::highlight_line(comment, "pvc");
+        assert!(highlighted.iter().all(|span| span.dim), "{highlighted:?}");
     }
 }
